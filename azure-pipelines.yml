@@ -1,0 +1,372 @@
+# =====================================================================
+# 8CLD201 — Devoir 3 — Conteneur Linux, registre, slots et approbation
+#
+# 1. Preparer          : infra Bicep, secrets, photos, az acr build
+# 2. DeployerStaging   : redémarre le slot staging sur la nouvelle image
+# 3. Approbation       : validation manuelle du propriétaire (pool: server)
+# 4. Echanger          : swap staging -> production
+#
+# La variable secrète pipelineSecretValue est définie dans l'interface
+# Azure DevOps (Variables > Keep this value secret), jamais dans ce fichier.
+# =====================================================================
+
+trigger:
+  branches:
+    include:
+      - main
+
+variables:
+  # ----- Valeurs à adapter -----
+  azureServiceConnection: 'sc-devoir3'
+  resourceGroupName: 'rg-rouf30040400'
+  location: 'canadacentral'
+  appServiceSku: 'S1'
+  imageSourcePath: 'images'
+  pipelineSecretName: 'pipeline-secret'
+  runtimeSecretName: 'runtime-secret'
+  stagingSlotName: 'staging'
+  productionApprover: 'fabien.roux26@free.fr'
+  alertEmail: 'fabien.roux26@free.fr'
+  seuilMs: '500'
+
+  # ----- Noms dérivés (mêmes règles que infra/main.bicep) -----
+  suffixe: 'rouf30040400'
+  webAppName: 'app-devoir3-$(suffixe)'
+  acrName: 'acr$(suffixe)'
+  keyVaultName: 'kv-$(suffixe)'
+  storageAccountName: 'st$(suffixe)'
+  imageName: 'devoir3'
+  stagingUrl: 'https://$(webAppName)-$(stagingSlotName).azurewebsites.net'
+  productionUrl: 'https://$(webAppName).azurewebsites.net'
+
+# Agent auto-hébergé Windows du cours.
+pool:
+  name: 'Default'
+
+stages:
+  # ===================================================================
+  # 1. PRÉPARER — seule étape qui extrait le dépôt
+  # ===================================================================
+  - stage: Preparer
+    displayName: '1. Preparer (infra, secrets, images, build ACR)'
+    jobs:
+      - job: Preparer
+        displayName: 'Preparer'
+        steps:
+          - checkout: self
+
+          # --- Groupe de ressources dans la bonne région ---
+          - task: AzureCLI@2
+            displayName: 'Creer ou recreer le groupe de ressources'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'ps'
+              scriptLocation: 'inlineScript'
+              powerShellErrorActionPreference: 'continue'
+              inlineScript: |
+                $existant = az group show --name '$(resourceGroupName)' --query location -o tsv 2>$null
+                if ($existant -and $existant -ne '$(location)') {
+                  Write-Host "Le groupe existe dans '$existant' : suppression (attente de la fin)..."
+                  az group delete --name '$(resourceGroupName)' --yes
+                  if ($LASTEXITCODE -ne 0) { throw 'Suppression du groupe impossible.' }
+                }
+                az group create --name '$(resourceGroupName)' --location '$(location)' --output none
+                if ($LASTEXITCODE -ne 0) { throw 'Creation du groupe impossible.' }
+                Write-Host "Groupe '$(resourceGroupName)' pret dans '$(location)'."
+
+          # --- Coffre supprimé (soft-delete) portant le même nom : on le purge ---
+          - task: AzureCLI@2
+            displayName: 'Purger un ancien coffre supprime du meme nom'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'ps'
+              scriptLocation: 'inlineScript'
+              powerShellErrorActionPreference: 'continue'
+              inlineScript: |
+                $supprime = az keyvault list-deleted --resource-type vault --query "[?name=='$(keyVaultName)'].name" -o tsv
+                if ($supprime) {
+                  Write-Host "Coffre '$(keyVaultName)' a l'etat supprime : purge..."
+                  az keyvault purge --name '$(keyVaultName)'
+                  if ($LASTEXITCODE -ne 0) { throw 'Purge du coffre impossible.' }
+                } else {
+                  Write-Host 'Aucun coffre supprime a purger.'
+                }
+
+          # --- Bicep : relecture de la production, puis déploiement ---
+          - task: AzureCLI@2
+            displayName: 'Deployer le Bicep (production conservee)'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'ps'
+              scriptLocation: 'inlineScript'
+              powerShellErrorActionPreference: 'continue'
+              inlineScript: |
+                # Identifiant d'objet du principal : claim "oid" du jeton (pas besoin de droits Graph).
+                $jeton = az account get-access-token --query accessToken -o tsv
+                $charge = $jeton.Split('.')[1].Replace('-', '+').Replace('_', '/')
+                switch ($charge.Length % 4) { 2 { $charge += '==' } 3 { $charge += '=' } }
+                $oid = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($charge)) | ConvertFrom-Json).oid
+                Write-Host "Principal du pipeline : $oid"
+
+                # Image actuellement en production (vide au premier déploiement).
+                $imageProd = ''
+                $site = az webapp list --resource-group '$(resourceGroupName)' --query "[?name=='$(webAppName)'].name" -o tsv 2>$null
+                if ($site) {
+                  $imageProd = az webapp config show --resource-group '$(resourceGroupName)' --name '$(webAppName)' --query linuxFxVersion -o tsv
+                }
+                if ($imageProd) { Write-Host "Production actuelle conservee : $imageProd" }
+                else { Write-Host 'Premier deploiement : la production pointera vers l etiquette attente.' }
+
+                # Fichier de paramètres : évite que cmd.exe interprète le caractère | de linuxFxVersion.
+                $parametres = @{
+                  '$schema' = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'
+                  contentVersion = '1.0.0.0'
+                  parameters = @{
+                    suffixe                  = @{ value = '$(suffixe)' }
+                    location                 = @{ value = '$(location)' }
+                    appServiceSku            = @{ value = '$(appServiceSku)' }
+                    stagingSlotName          = @{ value = '$(stagingSlotName)' }
+                    imageTag                 = @{ value = '$(Build.BuildId)' }
+                    productionLinuxFxVersion = @{ value = "$imageProd" }
+                    pipelinePrincipalId      = @{ value = "$oid" }
+                    alertEmail               = @{ value = '$(alertEmail)' }
+                    seuilMs                  = @{ value = [int]'$(seuilMs)' }
+                    pipelineSecretName       = @{ value = '$(pipelineSecretName)' }
+                    runtimeSecretName        = @{ value = '$(runtimeSecretName)' }
+                  }
+                }
+                $fichier = Join-Path '$(Agent.TempDirectory)' 'parametres-devoir3.json'
+                [IO.File]::WriteAllText($fichier, ($parametres | ConvertTo-Json -Depth 5))
+
+                az deployment group create `
+                  --resource-group '$(resourceGroupName)' `
+                  --name 'devoir3-$(Build.BuildId)' `
+                  --template-file '$(Build.SourcesDirectory)/infra/main.bicep' `
+                  --parameters "@$fichier" `
+                  --query properties.outputs -o json
+                if ($LASTEXITCODE -ne 0) { throw 'Deploiement Bicep en echec.' }
+
+          # --- Secrets : valeur secrète du pipeline + valeur générée à chaque build ---
+          - task: AzureCLI@2
+            displayName: 'Ecrire les secrets dans Key Vault'
+            env:
+              VALEUR_SECRET_PIPELINE: $(pipelineSecretValue)
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'ps'
+              scriptLocation: 'inlineScript'
+              powerShellErrorActionPreference: 'continue'
+              inlineScript: |
+                # Variable absente : Azure DevOps laisse le texte littéral "$ ( pipelineSecretValue )".
+                if ([string]::IsNullOrEmpty($env:VALEUR_SECRET_PIPELINE) -or $env:VALEUR_SECRET_PIPELINE.StartsWith('$' + '(')) {
+                  throw 'La variable secrete pipelineSecretValue n est pas definie dans le pipeline.'
+                }
+
+                # Valeur d'exécution : différente à chaque build, masquée dans les journaux.
+                $valeurExecution = "build-$(Build.BuildId)-" + [guid]::NewGuid().ToString('N')
+                Write-Host "##vso[task.setsecret]$valeurExecution"
+
+                # Les valeurs passent par des fichiers temporaires, jamais sur la ligne de commande.
+                $secrets = @(
+                  @{ nom = '$(pipelineSecretName)'; valeur = $env:VALEUR_SECRET_PIPELINE },
+                  @{ nom = '$(runtimeSecretName)';  valeur = $valeurExecution }
+                )
+                foreach ($s in $secrets) {
+                  $fichier = Join-Path '$(Agent.TempDirectory)' ([guid]::NewGuid().ToString('N'))
+                  [IO.File]::WriteAllText($fichier, $s.valeur)
+                  $ok = $false
+                  # Le rôle Key Vault Secrets Officer vient d'être attribué : on attend sa propagation.
+                  for ($i = 1; $i -le 15 -and -not $ok; $i++) {
+                    az keyvault secret set --vault-name '$(keyVaultName)' --name $s.nom --file $fichier --encoding utf-8 --output none
+                    if ($LASTEXITCODE -eq 0) { $ok = $true }
+                    else { Write-Host "Secret $($s.nom) : tentative $i refusee (propagation RBAC), nouvel essai dans 20 s."; Start-Sleep -Seconds 20 }
+                  }
+                  Remove-Item $fichier -Force
+                  if (-not $ok) { throw "Ecriture du secret $($s.nom) impossible." }
+                  Write-Host "Secret $($s.nom) ecrit."
+                }
+
+          # --- Photos : téléversées avec l'identité du pipeline (auth-mode login) ---
+          - task: AzureCLI@2
+            displayName: 'Televerser les images dans le conteneur prive'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'ps'
+              scriptLocation: 'inlineScript'
+              powerShellErrorActionPreference: 'continue'
+              inlineScript: |
+                $source = Join-Path '$(Build.SourcesDirectory)' '$(imageSourcePath)'
+                $ok = $false
+                for ($i = 1; $i -le 15 -and -not $ok; $i++) {
+                  az storage blob upload-batch --account-name '$(storageAccountName)' --destination 'images' `
+                    --source $source --auth-mode login --overwrite --output none
+                  if ($LASTEXITCODE -eq 0) { $ok = $true }
+                  else { Write-Host "Televersement : tentative $i refusee (propagation RBAC), nouvel essai dans 20 s."; Start-Sleep -Seconds 20 }
+                }
+                if (-not $ok) { throw 'Televersement des images impossible.' }
+                az storage blob list --account-name '$(storageAccountName)' --container-name 'images' --auth-mode login --query '[].name' -o tsv
+
+          # --- Image : construite et poussée par le registre lui-même ---
+          - task: AzureCLI@2
+            displayName: 'Construire et pousser devoir3:$(Build.BuildId) (az acr build)'
+            env:
+              PYTHONIOENCODING: 'utf-8'
+              PYTHONUTF8: '1'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'ps'
+              scriptLocation: 'inlineScript'
+              powerShellErrorActionPreference: 'continue'
+              workingDirectory: '$(Build.SourcesDirectory)'
+              inlineScript: |
+                az acr build --registry '$(acrName)' --image '$(imageName):$(Build.BuildId)' --file Dockerfile .
+                if ($LASTEXITCODE -ne 0) { throw 'az acr build en echec.' }
+                az acr repository show-tags --name '$(acrName)' --repository '$(imageName)' -o table
+
+  # ===================================================================
+  # 2. DÉPLOYER VERS STAGING — sans extraire le dépôt
+  # ===================================================================
+  - stage: DeployerStaging
+    displayName: '2. Deployer vers staging'
+    dependsOn: Preparer
+    jobs:
+      - job: Staging
+        displayName: 'Staging'
+        steps:
+          - checkout: none
+
+          - task: AzureCLI@2
+            displayName: 'Redemarrer le slot staging sur la nouvelle image'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'ps'
+              scriptLocation: 'inlineScript'
+              powerShellErrorActionPreference: 'continue'
+              inlineScript: |
+                $image = az webapp config show --resource-group '$(resourceGroupName)' --name '$(webAppName)' --slot '$(stagingSlotName)' --query linuxFxVersion -o tsv
+                Write-Host "Image du slot staging : $image"
+                az webapp restart --resource-group '$(resourceGroupName)' --name '$(webAppName)' --slot '$(stagingSlotName)'
+                if ($LASTEXITCODE -ne 0) { throw 'Redemarrage du slot staging impossible.' }
+
+          - task: PowerShell@2
+            displayName: 'Verifier staging (/health, secrets, miniatures)'
+            inputs:
+              targetType: 'inline'
+              errorActionPreference: 'continue'
+              script: |
+                [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                $sante = $null
+                for ($i = 1; $i -le 40 -and -not $sante; $i++) {
+                  try { $sante = Invoke-RestMethod -Uri '$(stagingUrl)/health' -TimeoutSec 30 }
+                  catch { Write-Host "Tentative $i : staging ne repond pas encore (tirage de l image), attente 20 s."; Start-Sleep -Seconds 20 }
+                }
+                if (-not $sante -or $sante.etat -ne 'sain') { throw 'Staging ne repond pas sur /health.' }
+                Write-Host "/health : etat = $($sante.etat)"
+
+                # La page contient les valeurs des secrets : on ne l'affiche pas, on la vérifie.
+                $ok = $false
+                for ($i = 1; $i -le 10 -and -not $ok; $i++) {
+                  $page = (Invoke-WebRequest -Uri '$(stagingUrl)/' -UseBasicParsing -TimeoutSec 60).Content
+                  $miniatures = ([regex]::Matches($page, 'thumb-img')).Count
+                  $erreur = $page -match 'alert-warning'
+                  Write-Host "Tentative $i : $miniatures miniature(s), erreur Key Vault/stockage : $erreur"
+                  if ($miniatures -ge 3 -and -not $erreur) { $ok = $true } else { Start-Sleep -Seconds 20 }
+                }
+                if (-not $ok) { throw 'Staging n affiche pas les secrets et les trois miniatures.' }
+                Write-Host 'Staging valide : $(stagingUrl)'
+
+          # Recherche du propriétaire de l'abonnement pour l'approbation.
+          - task: AzureCLI@2
+            name: trouver
+            displayName: 'Trouver le proprietaire de l abonnement'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'ps'
+              scriptLocation: 'inlineScript'
+              powerShellErrorActionPreference: 'continue'
+              inlineScript: |
+                $abonnement = az account show --query id -o tsv
+                $noms = az role assignment list --scope "/subscriptions/$abonnement" --role Owner `
+                  --query "[?principalType=='User'].principalName" -o tsv 2>$null
+                $courriel = ''
+                foreach ($n in @($noms)) {
+                  if (-not $n) { continue }
+                  # Compte invité : prenom_domaine.fr#EXT#@annuaire -> prenom@domaine.fr
+                  if ($n -match '^(.+)#EXT#@') { $n = $Matches[1]; $p = $n.LastIndexOf('_'); $n = $n.Substring(0, $p) + '@' + $n.Substring($p + 1) }
+                  if ($n -match '@') { $courriel = $n; break }
+                }
+                if (-not $courriel) {
+                  $courriel = '$(productionApprover)'
+                  Write-Host "Aucun courriel de proprietaire trouve : repli sur productionApprover ($courriel)."
+                } else {
+                  Write-Host "Proprietaire de l abonnement : $courriel"
+                }
+                Write-Host "##vso[task.setvariable variable=approbateur;isOutput=true]$courriel"
+
+  # ===================================================================
+  # 3. APPROUVER LA PROMOTION — sans agent
+  # ===================================================================
+  - stage: Approbation
+    displayName: '3. Approuver la promotion'
+    dependsOn: DeployerStaging
+    jobs:
+      - job: Approuver
+        displayName: 'Approbation du proprietaire'
+        pool: server
+        timeoutInMinutes: 1500
+        variables:
+          approbateur: $[ stageDependencies.DeployerStaging.Staging.outputs['trouver.approbateur'] ]
+        steps:
+          - task: ManualValidation@1
+            timeoutInMinutes: 1440 # un jour
+            inputs:
+              notifyUsers: '$(approbateur)'
+              approvers: '$(approbateur)'
+              instructions: |
+                Build $(Build.BuildId) : verifier le slot staging avant de promouvoir.
+                Staging a verifier : $(stagingUrl)  (et $(stagingUrl)/health)
+                Production qui sera mise a jour par l echange : $(productionUrl)
+                Refus ou delai d un jour : la production reste inchangee.
+              onTimeout: 'reject'
+
+  # ===================================================================
+  # 4. ÉCHANGER STAGING ET PRODUCTION — sans extraire le dépôt
+  # ===================================================================
+  - stage: Echanger
+    displayName: '4. Echanger staging et production'
+    dependsOn: Approbation
+    condition: succeeded()
+    jobs:
+      - job: Echanger
+        displayName: 'Echange des slots'
+        steps:
+          - checkout: none
+
+          - task: AzureCLI@2
+            displayName: 'Echanger staging -> production'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'ps'
+              scriptLocation: 'inlineScript'
+              powerShellErrorActionPreference: 'continue'
+              inlineScript: |
+                az webapp deployment slot swap --resource-group '$(resourceGroupName)' --name '$(webAppName)' `
+                  --slot '$(stagingSlotName)' --target-slot production
+                if ($LASTEXITCODE -ne 0) { throw 'Echange des slots en echec.' }
+                $image = az webapp config show --resource-group '$(resourceGroupName)' --name '$(webAppName)' --query linuxFxVersion -o tsv
+                Write-Host "Production : $image"
+
+          - task: PowerShell@2
+            displayName: 'Verifier la production (/health)'
+            inputs:
+              targetType: 'inline'
+              errorActionPreference: 'continue'
+              script: |
+                [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                $sante = $null
+                for ($i = 1; $i -le 20 -and -not $sante; $i++) {
+                  try { $sante = Invoke-RestMethod -Uri '$(productionUrl)/health' -TimeoutSec 30 }
+                  catch { Write-Host "Tentative $i : production pas encore prete, attente 15 s."; Start-Sleep -Seconds 15 }
+                }
+                if (-not $sante -or $sante.etat -ne 'sain') { throw 'La production ne repond pas sur /health.' }
+                Write-Host 'Production en service : $(productionUrl)'
