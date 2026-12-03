@@ -1,0 +1,15 @@
+// Application Insights > Journaux (Logs)
+// Retrouve les appels lents générés par scripts/generer-charge.ps1 sur /lent.
+
+// 1) Durée moyenne par route sur les 30 dernières minutes : /lent dépasse le seuil de 500 ms.
+requests
+| where timestamp > ago(30m)
+| summarize appels = count(), moyenneMs = round(avg(duration), 0), p95Ms = round(percentile(duration, 95), 0) by name
+| order by moyenneMs desc;
+
+// 2) Détail des appels lents, minute par minute (même fenêtre que l'alerte : 5 minutes).
+requests
+| where timestamp > ago(30m)
+| where duration > 500
+| summarize appels = count(), moyenneMs = round(avg(duration), 0) by bin(timestamp, 1m), name, cloud_RoleInstance
+| order by timestamp desc
