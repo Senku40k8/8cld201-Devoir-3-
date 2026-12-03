@@ -1,0 +1,16 @@
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+TestResults/
+artifacts/
+*.nupkg
+.idea/
+appsettings.*.local.json
+infra/*.json
+
+# Captures d'écran pour la remise Moodle (peuvent montrer la valeur des secrets)
+captures/

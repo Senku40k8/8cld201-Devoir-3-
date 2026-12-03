@@ -1,0 +1,40 @@
+@model AspCoreNet.Services.VaultSecretsViewModel
+
+<section class="mb-4" aria-label="Key Vault secrets">
+    <div class="d-flex flex-wrap justify-content-between align-items-baseline gap-2">
+        <h2 class="h4 mb-0">Key Vault</h2>
+        <p class="text-muted small mb-0">Read at @Model.FetchedAtUtc.ToString("yyyy-MM-dd HH:mm:ss.fff") UTC</p>
+    </div>
+    <p class="text-muted small">Each page load reads the current secret values from Key Vault.</p>
+
+    @if (!string.IsNullOrWhiteSpace(Model.VaultUri))
+    {
+        <p class="small mb-3"><span class="text-muted">Vault:</span> @Model.VaultUri</p>
+    }
+
+    @if (!string.IsNullOrWhiteSpace(Model.Error))
+    {
+        <div class="alert alert-warning" role="alert">@Model.Error</div>
+    }
+
+    <div class="row g-3">
+        <div class="col-md-6">
+            <div class="card h-100">
+                <div class="card-body">
+                    <h3 class="h6 card-title">Pipeline secret</h3>
+                    <p class="text-muted small mb-2">@Model.PipelineSecretName</p>
+                    <p class="secret-value mb-0">@(Model.PipelineSecretValue ?? "—")</p>
+                </div>
+            </div>
+        </div>
+        <div class="col-md-6">
+            <div class="card h-100">
+                <div class="card-body">
+                    <h3 class="h6 card-title">Runtime secret</h3>
+                    <p class="text-muted small mb-2">@Model.RuntimeSecretName</p>
+                    <p class="secret-value mb-0">@(Model.RuntimeSecretValue ?? "—")</p>
+                </div>
+            </div>
+        </div>
+    </div>
+</section>
