@@ -1,0 +1,18 @@
+# Artefacts de compilation locaux : l'image recompile tout elle-même.
+**/bin/
+**/obj/
+
+# Les photos viennent du stockage Azure, pas de l'image.
+images/
+
+# Inutile dans le contexte de build (az acr build envoie ce dossier au registre).
+.git/
+.vs/
+.vscode/
+.idea/
+**/*.user
+infra/
+scripts/
+*.docx
+azure-pipelines.yml
+README.md
