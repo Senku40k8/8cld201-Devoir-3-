@@ -252,6 +252,7 @@ stages:
             displayName: 'Verifier staging (/health, secrets, miniatures)'
             inputs:
               targetType: 'inline'
+              pwsh: true # PowerShell 7 : evite le conflit de modules avec Windows PowerShell 5.1
               errorActionPreference: 'continue'
               script: |
                 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -360,6 +361,7 @@ stages:
             displayName: 'Verifier la production (/health)'
             inputs:
               targetType: 'inline'
+              pwsh: true # PowerShell 7 : evite le conflit de modules avec Windows PowerShell 5.1
               errorActionPreference: 'continue'
               script: |
                 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
