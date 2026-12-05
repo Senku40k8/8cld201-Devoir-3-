@@ -188,7 +188,7 @@ resource site 'Microsoft.Web/sites@2023-12-01' = {
     siteConfig: {
       linuxFxVersion: imageProduction
       acrUseManagedIdentityCreds: true
-      alwaysOn: true
+      alwaysOn: false // pas de ping de fond : sinon il fait osciller l alerte de latence
       ftpsState: 'Disabled'
       minTlsVersion: '1.2'
       appSettings: parametresApplication
@@ -208,7 +208,7 @@ resource slotStaging 'Microsoft.Web/sites/slots@2023-12-01' = {
     siteConfig: {
       linuxFxVersion: imageStaging
       acrUseManagedIdentityCreds: true
-      alwaysOn: true
+      alwaysOn: false // pas de ping de fond : sinon il fait osciller l alerte de latence
       ftpsState: 'Disabled'
       minTlsVersion: '1.2'
       appSettings: parametresApplication
